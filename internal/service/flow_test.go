@@ -935,3 +935,226 @@ func TestConcurrentCertificateIssueCreatesSingleTier(t *testing.T) {
 		t.Fatalf("concurrent certificate issue: succeeded=%d already_cert=%d certificates=%d notifications=%d audits=%d; want 1,1,1,1,1", succeeded, duplicate, len(certs), len(notifications), len(audits))
 	}
 }
+
+// TestLateFirstVisitAdvancesAcrossStagesToCompleted 复现 bug27：已发布活动在报名截止、
+// 进行期间与结束宽限期内全程无人打开详情，组织者在活动结束数小时后才第一次查看。此前
+// maybeAdvance 的「进行中」分支因 now 已超过宽限而不满足、「已完成」分支又要求状态
+// 为 in_progress 才迁移，于是状态被永久卡死在 registration_closed、CompletedAt 为空，
+// 后续反馈与终态流程全部不可用。修复后首次晚到访问应一步跨越多个阶段直接进入已完成。
+func TestLateFirstVisitAdvancesAcrossStagesToCompleted(t *testing.T) {
+	open := time.Date(2026, 8, 21, 8, 0, 0, 0, time.UTC)
+	svc, st, hasher := testEnv(t, open)
+	ctx := context.Background()
+	org := mustUser(t, st, hasher, "late-org", "org123x", model.RoleOrganizer)
+	vol := mustUser(t, st, hasher, "late-vol", "pass123", model.RoleVolunteer)
+	act, err := svc.Activity.Create(ctx, org, model.CreateActivityRequest{
+		Title: "晚到访问活动", Content: "验证报名截止后无人访问、结束数小时后才首访仍能结项",
+		Category: model.CatCommunity, Location: "社区", ContactName: "org", Capacity: 5,
+		SignupOpenAt: open.Add(-2 * time.Hour), SignupCloseAt: open.Add(time.Hour),
+		StartAt: open.Add(2 * time.Hour), EndAt: open.Add(4 * time.Hour), PlannedMinutes: 120, Publish: true,
+		CheckOutGrace: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Signup.Signup(ctx, vol, act.ID, model.SignupRequest{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 报名截止后全程无人访问，直接把时钟拨到活动结束宽限期之后数小时，模拟组织者首次晚到查看。
+	late := open.Add(6 * time.Hour)
+	svc.Activity.clock = fakeClock{t: late}
+	got, err := svc.Activity.Get(ctx, org, act.ID)
+	if err != nil {
+		t.Fatalf("Get after late first visit: %v", err)
+	}
+	if got.Status != model.ActivityCompleted {
+		t.Fatalf("status=%s; want completed (should cross registration_closed → in_progress → completed on first late visit)", got.Status)
+	}
+	if got.CompletedAt == nil {
+		t.Fatalf("completed_at is nil; want set to %v", late)
+	}
+	if !got.CompletedAt.Equal(late) {
+		t.Fatalf("completed_at=%v; want %v", *got.CompletedAt, late)
+	}
+
+	// 已完成的活动应允许后续终态流程：志愿者未签到，结项时应被标记为 no_show。
+	sg, err := st.GetSignupByActivityVolunteer(ctx, act.ID, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sg.Status != model.SignupNoShow {
+		t.Fatalf("signup status=%s; want no_show (markNoShows should run on lazy completion)", sg.Status)
+	}
+}
+
+// TestMaybeAdvanceIntermediateStagesNoOpWhenUnchanged 验证未跨过结束宽限的活动在
+// 未发生阶段变化时 maybeAdvance 不会写盘、也不会误改状态。
+func TestMaybeAdvanceIntermediateStagesNoOpWhenUnchanged(t *testing.T) {
+	open := time.Date(2026, 8, 21, 8, 0, 0, 0, time.UTC)
+	svc, st, hasher := testEnv(t, open)
+	ctx := context.Background()
+	org := mustUser(t, st, hasher, "noop-org", "org123x", model.RoleOrganizer)
+	act, err := svc.Activity.Create(ctx, org, model.CreateActivityRequest{
+		Title: "无变化活动", Content: "验证未跨阶段时 maybeAdvance 不写盘", Category: model.CatCommunity,
+		Location: "社区", ContactName: "org", Capacity: 5,
+		SignupOpenAt: open.Add(-2 * time.Hour), SignupCloseAt: open.Add(time.Hour),
+		StartAt: open.Add(2 * time.Hour), EndAt: open.Add(4 * time.Hour), PlannedMinutes: 120, Publish: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.GetActivity(ctx, act.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 时钟处于报名开放期内，状态应仍为 published，maybeAdvance 不应写盘。
+	got, err := svc.Activity.Get(ctx, org, act.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.ActivityPublished {
+		t.Fatalf("status=%s; want published", got.Status)
+	}
+	after, err := st.GetActivity(ctx, act.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("UpdatedAt changed: before=%v after=%v; want unchanged when no stage transition", before.UpdatedAt, after.UpdatedAt)
+	}
+}
+
+// TestMaybeAdvanceInProgressThenComplete 验证正常顺序推进：报名截止 → 进行中 → 已完成。
+func TestMaybeAdvanceInProgressThenComplete(t *testing.T) {
+	open := time.Date(2026, 8, 21, 8, 0, 0, 0, time.UTC)
+	svc, st, hasher := testEnv(t, open)
+	ctx := context.Background()
+	org := mustUser(t, st, hasher, "seq-org", "org123x", model.RoleOrganizer)
+	act, err := svc.Activity.Create(ctx, org, model.CreateActivityRequest{
+		Title: "顺序推进活动", Content: "验证报名截止后进入进行中、结束宽限后进入已完成",
+		Category: model.CatCommunity, Location: "社区", ContactName: "org", Capacity: 5,
+		SignupOpenAt: open.Add(-2 * time.Hour), SignupCloseAt: open.Add(-time.Hour),
+		StartAt: open, EndAt: open.Add(2 * time.Hour), PlannedMinutes: 120, Publish: true,
+		CheckOutGrace: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 进入活动进行期但仍在宽限内：应推进到 in_progress。
+	svc.Activity.clock = fakeClock{t: open.Add(time.Hour)}
+	got, err := svc.Activity.Get(ctx, org, act.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.ActivityInProgress {
+		t.Fatalf("status=%s; want in_progress", got.Status)
+	}
+	if got.CompletedAt != nil {
+		t.Fatalf("completed_at set prematurely: %v", *got.CompletedAt)
+	}
+
+	// 跨过结束宽限：应推进到 completed。
+	late := open.Add(3 * time.Hour)
+	svc.Activity.clock = fakeClock{t: late}
+	got, err = svc.Activity.Get(ctx, org, act.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.ActivityCompleted {
+		t.Fatalf("status=%s; want completed", got.Status)
+	}
+	if got.CompletedAt == nil || !got.CompletedAt.Equal(late) {
+		t.Fatalf("completed_at=%v; want %v", got.CompletedAt, late)
+	}
+	// 再次访问不应重复结项或重复标记缺席。
+	stored, err := st.GetActivity(ctx, act.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != model.ActivityCompleted || !stored.CompletedAt.Equal(late) {
+		t.Fatalf("repeated visit changed state: status=%s completed_at=%v", stored.Status, stored.CompletedAt)
+	}
+}
+
+// TestConcurrentLateGetAndCompleteMarksNoShowOnce 验证惰性结项（maybeAdvance 经 Get 触发）
+// 与显式结项（Complete）并发时，两者都走 store.ReserveActivityCompletion 的同一原子点，
+// 只有胜出请求触发 markNoShows，迟到访问的修复不会引入重复标记缺席与重复扣分。
+func TestConcurrentLateGetAndCompleteMarksNoShowOnce(t *testing.T) {
+	open := time.Date(2026, 8, 21, 8, 0, 0, 0, time.UTC)
+	base := store.NewMemoryStore(nil, nil)
+	hasher := auth.NewPasswordHasher()
+	setup := NewServices(base, hasher, auth.NewSessionManager(time.Hour), fakeClock{t: open}, 3)
+	ctx := context.Background()
+	org := mustUser(t, base, hasher, "late-complete-org", "org123x", model.RoleOrganizer)
+	vol := mustUser(t, base, hasher, "late-complete-vol", "pass123", model.RoleVolunteer)
+	act, err := setup.Activity.Create(ctx, org, model.CreateActivityRequest{
+		Title: "并发惰性结项活动", Content: "验证惰性结项与显式结项并发只标记缺席一次",
+		Category: model.CatCommunity, Location: "社区", ContactName: "org", Capacity: 2,
+		SignupOpenAt: open.Add(-time.Hour), SignupCloseAt: open.Add(time.Hour),
+		StartAt: open.Add(2 * time.Hour), EndAt: open.Add(4 * time.Hour), PlannedMinutes: 120, Publish: true,
+		CheckOutGrace: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setup.Signup.Signup(ctx, vol, act.ID, model.SignupRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	// 时钟拨到结束宽限之后（EndAt+grace=open+4h30m，now=open+5h 严格晚于宽限截止）：
+	// Get 的 maybeAdvance 与 Complete 都会经 ReserveActivityCompletion 尝试结项。
+	barrier := &noShowBarrierStore{Store: base, ready: make(chan struct{}, 2), release: make(chan struct{})}
+	svc := NewServices(barrier, hasher, auth.NewSessionManager(time.Hour), fakeClock{t: open.Add(5 * time.Hour)}, 3)
+
+	type result struct {
+		status model.ActivityStatus
+		err    error
+	}
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got, gerr := svc.Activity.Get(ctx, org, act.ID)
+		results <- result{status: got.Status, err: gerr}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got, cerr := svc.Activity.Complete(ctx, org, act.ID)
+		results <- result{status: got.Status, err: cerr}
+	}()
+	<-barrier.ready
+	<-barrier.ready
+	close(barrier.release)
+	wg.Wait()
+	close(results)
+
+	// 两个入口最终都向调用方返回 completed：胜出者写状态并触发 markNoShows，
+	// 落败者（Get 经 maybeAdvance）在锁内读到已是 completed 即返回当前记录且不报错——
+	// 对只读的 Get 而言活动确实已完成，不应报错；其 markNoShows 被跳过。因此真正的不变量
+	// 是缺席扣分流水只有一条：markNoShows 只随胜出请求触发一次。
+	seenCompleted := 0
+	for r := range results {
+		switch {
+		case r.err == nil && r.status == model.ActivityCompleted:
+			seenCompleted++
+		case errors.Is(r.err, model.ErrInvalidActivityStatus):
+			// Complete 落败时会返回 ErrInvalidActivityStatus（它不改写已存在状态）。
+			seenCompleted++
+		default:
+			t.Fatalf("unexpected result: status=%s err=%v", r.status, r.err)
+		}
+	}
+	if seenCompleted != 2 {
+		t.Fatalf("concurrent late-get and complete: seen_completed=%d; want 2 (both observe completed)", seenCompleted)
+	}
+	ledgers, err := base.ListPointLedgers(ctx, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ledgers) != 1 {
+		t.Fatalf("concurrent late-get and complete: point_ledgers=%d; want 1 (markNoShows fires once)", len(ledgers))
+	}
+}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -382,33 +383,61 @@ func (s *ActivityService) maybeAdvance(ctx context.Context, id string) (model.Ac
 		return model.Activity{}, err
 	}
 	now := s.clock.Now()
-	changed := false
+	origStatus := act.Status
+	completedAt := act.CompletedAt
+	completing := false
 	if act.Status == model.ActivityPublished && now.After(act.SignupCloseAt) {
 		act.Status = model.ActivityRegistrationClosed
-		changed = true
 	}
 	if (act.Status == model.ActivityPublished || act.Status == model.ActivityRegistrationClosed) &&
 		!now.Before(act.StartAt) && now.Before(act.EndAt.Add(time.Duration(act.CheckOutGrace)*time.Minute)) {
 		act.Status = model.ActivityInProgress
-		changed = true
 	}
-	if act.Status == model.ActivityInProgress && now.After(act.EndAt.Add(time.Duration(act.CheckOutGrace)*time.Minute)) {
+	if !act.Status.IsTerminal() && now.After(act.EndAt.Add(time.Duration(act.CheckOutGrace)*time.Minute)) {
+		// 已跨过结束宽限期的活动无论此前处于 published、registration_closed 还是 in_progress，
+		// 都应惰性推进至已完成。此前仅允许 in_progress → completed，一旦活动在报名截止后的进行
+		// 期间与结束宽限期内从未被访问，状态便停留在 registration_closed：此时「进行中」分支因
+		// now 已超过宽限而不满足、「已完成」分支又因状态非 in_progress 而不满足，maybeAdvance
+		// 返回 changed=false，状态被永久卡死在 registration_closed，CompletedAt 为空，后续反馈与
+		// 终态流程全部不可用。改为只要非终态且已过宽限即可直接结项，首次晚到访问也能一步到位。
 		act.Status = model.ActivityCompleted
 		t := now
 		act.CompletedAt = &t
-		changed = true
+		completedAt = &t
+		completing = true
 	}
-	if changed {
-		act.UpdatedAt = now
-		act, err = s.store.UpdateActivity(ctx, act)
+	if completing {
+		// 结项路径：走 store.ReserveActivityCompletion 的单次写锁，与 Complete 走同一原子路径，
+		// 同一活动的并发惰性推进/结项请求只会有一个胜出，其余在锁内读到已是 completed 即返回
+		// ErrInvalidActivityStatus，markNoShows 等副作用只随胜出请求触发一次。
+		saved, err := s.store.ReserveActivityCompletion(ctx, act)
 		if err != nil {
+			if errors.Is(err, model.ErrInvalidActivityStatus) {
+				// 并发请求已抢先完成结项：返回当前已完成的记录，不再触发 markNoShows。
+				current, gerr := s.store.GetActivity(ctx, id)
+				if gerr != nil {
+					return model.Activity{}, gerr
+				}
+				return current, nil
+			}
 			return model.Activity{}, err
 		}
-		if act.Status == model.ActivityCompleted {
-			_ = s.markNoShows(ctx, act, now)
+		if saved.Status == model.ActivityCompleted && completedAt != nil {
+			_ = s.markNoShows(ctx, saved, *completedAt)
 		}
+		return saved, nil
 	}
-	return act, nil
+	// 中间推进（published → registration_closed → in_progress）：只改状态字段，不触发
+	// markNoShows 等副作用。状态未变则直接返回，避免无谓写盘。
+	if act.Status == origStatus {
+		return act, nil
+	}
+	act.UpdatedAt = now
+	saved, err := s.store.UpdateActivity(ctx, act)
+	if err != nil {
+		return model.Activity{}, err
+	}
+	return saved, nil
 }
 
 func (s *ActivityService) transition(ctx context.Context, actor model.User, id string, from, to model.ActivityStatus) (model.PublicActivity, error) {
@@ -435,7 +464,11 @@ func (s *ActivityService) SubmitFeedback(ctx context.Context, actor model.User, 
 	if !actor.IsVolunteer() {
 		return model.Feedback{}, model.ErrNotVolunteer
 	}
-	act, err := s.store.GetActivity(ctx, activityID)
+	// 反馈与终态流程同样可能成为已结束活动在窗口期内首次被访问的入口，因此同样需要
+	// 惰性推进：组织者晚到查看详情只是典型场景，若志愿者在活动结束数小时后直接发起反馈，
+	// 也应在此一步跨越 registration_closed → completed，否则反馈因状态未推进而报
+	// ErrActivityNotCompleted，与「首次晚到访问也应直接进入已完成状态」的预期不符。
+	act, err := s.maybeAdvance(ctx, activityID)
 	if err != nil {
 		return model.Feedback{}, err
 	}
